@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-agent-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p edgeconnect-agent -p edgeconnect-relay
+      - run: |
+          mkdir -p dist
+          cp target/release/edgeconnect-agent dist/edgeconnect-agent-x86_64-unknown-linux-gnu
+          cp target/release/edgeconnect-relay dist/edgeconnect-relay-x86_64-unknown-linux-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-x86_64
+          path: dist/*
+
+  build-agent-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p edgeconnect-agent
+      - run: |
+          mkdir -p dist
+          cp target/release/edgeconnect-agent dist/edgeconnect-agent-aarch64-unknown-linux-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-arm64
+          path: dist/*
+
+  publish:
+    needs: [build-agent-x86_64, build-agent-arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
