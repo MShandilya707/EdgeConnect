@@ -84,6 +84,38 @@ const sessions = new Map<string, DeviceSession>();
 let activeDeviceId: string | null = null;
 let viewMode: ViewMode = "gui";
 let broadcastInput = false;
+let sessionToken: string | null = sessionStorage.getItem("edgeconnect_session_token");
+let sessionExpiresAt = Number(sessionStorage.getItem("edgeconnect_session_exp") || "0");
+
+async function ensureSessionToken(baseHttp: string, accessToken: string): Promise<string> {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (sessionToken && sessionExpiresAt > nowSecs + 30 && !accessToken) {
+    return sessionToken;
+  }
+  if (!accessToken && sessionToken) {
+    return sessionToken;
+  }
+  const loginRes = await fetch(`${baseHttp}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ access_token: accessToken }),
+  });
+  if (!loginRes.ok) {
+    sessionToken = null;
+    sessionExpiresAt = 0;
+    sessionStorage.removeItem("edgeconnect_session_token");
+    sessionStorage.removeItem("edgeconnect_session_exp");
+    throw new Error(`Auth failed (${loginRes.status})`);
+  }
+  const data = await loginRes.json();
+  sessionToken = data.session_token;
+  sessionExpiresAt = data.expires_at;
+  if (sessionToken) {
+    sessionStorage.setItem("edgeconnect_session_token", sessionToken);
+    sessionStorage.setItem("edgeconnect_session_exp", String(sessionExpiresAt));
+  }
+  return sessionToken!;
+}
 
 function showError(msg: string) {
   connectErrorEl.textContent = msg;
@@ -109,9 +141,14 @@ btnFetch.addEventListener("click", async () => {
   const token = tokenInput.value.trim();
 
   try {
+    const authToken = await ensureSessionToken(base, token);
     const res = await fetch(`${base}/api/devices`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${authToken}` },
     });
+    if (res.status === 401) {
+      sessionToken = null;
+      sessionStorage.removeItem("edgeconnect_session_token");
+    }
     if (!res.ok) {
       showError(`Auth or relay error (${res.status})`);
       return;
@@ -274,7 +311,7 @@ function connectToDevice(device: DeviceSummary) {
       JSON.stringify({
         type: "browser_join",
         device_id: device.device_id,
-        access_token: token,
+        access_token: sessionToken || token,
       })
     );
   };

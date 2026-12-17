@@ -1,44 +1,70 @@
+mod auth;
+
 use std::{
     collections::HashMap,
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
+use auth::{AuthConfig, AuthRateLimiter, sha256_hex};
 use axum::{
     Json, Router,
     extract::{
-        Query, State,
+        ConnectInfo, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use clap::Parser;
 use edgeconnect_protocol::{DeviceCapabilities, IceServerConfig, SignalMessage};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
 use tokio::sync::{RwLock, mpsc};
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    services::ServeDir,
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 #[derive(Parser, Debug)]
 #[command(name = "edgeconnect-relay", about = "Signaling & token-auth relay for EdgeConnect")]
 struct Args {
+    /// Print the SHA-256 hex hash of a device token (for --devices-file) and exit
+    #[arg(long)]
+    hash_token: Option<String>,
+
     /// Address to listen on
     #[arg(long, env = "EDGECONNECT_LISTEN", default_value = "0.0.0.0:8080")]
     listen: SocketAddr,
 
-    /// Shared secret required for device agents to register
-    #[arg(long, env = "EDGECONNECT_DEVICE_TOKEN")]
-    device_token: String,
+    /// Path to JSON file mapping device_id -> sha256_hex(token)
+    #[arg(long, env = "EDGECONNECT_DEVICES_FILE")]
+    devices_file: Option<PathBuf>,
 
-    /// Access token required for browsers to list/connect to devices
+    /// Optional shared fallback secret for unlisted device agents
+    #[arg(long, env = "EDGECONNECT_DEVICE_TOKEN")]
+    device_token: Option<String>,
+
+    /// Master access token used to obtain browser session tokens
     #[arg(long, env = "EDGECONNECT_ACCESS_TOKEN")]
-    access_token: String,
+    access_token: Option<String>,
+
+    /// HMAC secret for signing browser session tokens (random ephemeral if omitted)
+    #[arg(long, env = "EDGECONNECT_SESSION_SECRET")]
+    session_secret: Option<String>,
+
+    /// Browser session token lifetime in seconds
+    #[arg(long, env = "EDGECONNECT_SESSION_TTL_SECS", default_value_t = 3600)]
+    session_ttl_secs: u64,
+
+    /// Comma-separated allowed CORS origins (e.g. https://edge.example.com). Empty = same-origin + localhost dev.
+    #[arg(long, env = "EDGECONNECT_ALLOWED_ORIGINS", default_value = "http://127.0.0.1:5173,http://localhost:5173")]
+    allowed_origins: String,
 
     /// STUN server URLs (comma-separated)
     #[arg(
@@ -82,28 +108,11 @@ struct ActiveSession {
 }
 
 struct AppState {
-    device_token: String,
-    access_token: String,
+    auth: AuthConfig,
+    rate_limiter: AuthRateLimiter,
     ice_servers: Vec<IceServerConfig>,
     devices: RwLock<HashMap<String, ConnectedDevice>>,
     sessions: RwLock<HashMap<String, ActiveSession>>,
-}
-
-impl AppState {
-    fn verify_device_token(&self, candidate: &str) -> bool {
-        constant_time_eq(self.device_token.as_bytes(), candidate.as_bytes())
-    }
-
-    fn verify_access_token(&self, candidate: &str) -> bool {
-        constant_time_eq(self.access_token.as_bytes(), candidate.as_bytes())
-    }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.ct_eq(b).into()
 }
 
 #[derive(Serialize)]
@@ -118,6 +127,11 @@ struct TokenQuery {
     token: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct LoginRequest {
+    access_token: String,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -128,6 +142,37 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+
+    if let Some(raw_token) = args.hash_token {
+        println!("{}", sha256_hex(&raw_token));
+        return Ok(());
+    }
+
+    let access_token = args
+        .access_token
+        .ok_or_else(|| anyhow::anyhow!("--access-token (or EDGECONNECT_ACCESS_TOKEN) is required"))?;
+
+    let device_hashes = match &args.devices_file {
+        Some(path) => AuthConfig::load_device_hashes(path)?,
+        None => HashMap::new(),
+    };
+
+    if device_hashes.is_empty() && args.device_token.is_none() {
+        anyhow::bail!("Provide --devices-file and/or --device-token so devices can authenticate");
+    }
+
+    let session_secret = match args.session_secret {
+        Some(s) => s.into_bytes(),
+        None => format!("{}{}", Uuid::new_v4(), Uuid::new_v4()).into_bytes(),
+    };
+
+    let auth = AuthConfig {
+        device_hashes,
+        fallback_device_token: args.device_token,
+        access_token,
+        session_secret,
+        session_ttl_secs: args.session_ttl_secs,
+    };
 
     let mut ice_servers = vec![IceServerConfig {
         urls: args
@@ -148,9 +193,11 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    let cors = build_cors_layer(&args.allowed_origins);
+
     let state = Arc::new(AppState {
-        device_token: args.device_token,
-        access_token: args.access_token,
+        auth,
+        rate_limiter: AuthRateLimiter::new(10, Duration::from_secs(300)),
         ice_servers,
         devices: RwLock::new(HashMap::new()),
         sessions: RwLock::new(HashMap::new()),
@@ -158,10 +205,11 @@ async fn main() -> anyhow::Result<()> {
 
     let mut app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/api/auth/login", post(login))
         .route("/api/devices", get(list_devices))
         .route("/ws/device", get(ws_device_handler))
         .route("/ws/browser", get(ws_browser_handler))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .with_state(state);
 
     if let Some(static_dir) = args.static_dir {
@@ -171,8 +219,31 @@ async fn main() -> anyhow::Result<()> {
 
     info!(listen = %args.listen, "EdgeConnect Relay listening");
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
+}
+
+fn build_cors_layer(origins_csv: &str) -> CorsLayer {
+    let origins: Vec<HeaderValue> = origins_csv
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| HeaderValue::from_str(s).ok())
+        .collect();
+
+    let layer = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([axum::http::header::AUTHORIZATION, axum::http::header::CONTENT_TYPE]);
+
+    if origins.is_empty() {
+        layer
+    } else {
+        layer.allow_origin(AllowOrigin::list(origins))
+    }
 }
 
 async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -183,6 +254,45 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "devices": device_count,
         "sessions": session_count,
     }))
+}
+
+async fn login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<LoginRequest>,
+) -> impl IntoResponse {
+    let ip = addr.ip();
+    if state.rate_limiter.is_blocked(ip) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "too many failed auth attempts; try again later" })),
+        )
+            .into_response();
+    }
+
+    if !state.auth.verify_access_token(&body.access_token) {
+        state.rate_limiter.record_failure(ip);
+        warn!(%ip, "Rejected login attempt");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid access token" })),
+        )
+            .into_response();
+    }
+
+    state.rate_limiter.clear(ip);
+    match state.auth.issue_session_token("browser") {
+        Ok((session_token, expires_at)) => Json(serde_json::json!({
+            "session_token": session_token,
+            "expires_at": expires_at,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn list_devices(
@@ -196,10 +306,10 @@ async fn list_devices(
         .and_then(|s| s.strip_prefix("Bearer "));
 
     let token = bearer.or(query.token.as_deref()).unwrap_or("");
-    if !state.verify_access_token(token) {
+    if !state.auth.verify_browser_credential(token) {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "invalid access token" })),
+            Json(serde_json::json!({ "error": "invalid or expired session token" })),
         )
             .into_response();
     }
@@ -226,9 +336,10 @@ async fn ws_device_handler(
 
 async fn ws_browser_handler(
     ws: WebSocketUpgrade,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_browser_socket(socket, state))
+    ws.on_upgrade(move |socket| handle_browser_socket(socket, addr, state))
 }
 
 fn send_signal(tx: &Tx, msg: &SignalMessage) {
@@ -273,7 +384,7 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<AppState>) {
                 device_token,
                 capabilities,
             } => {
-                if !state.verify_device_token(&device_token) {
+                if !state.auth.verify_device(&device_id, &device_token) {
                     warn!(device_id = %device_id, "Device registration rejected: invalid token");
                     send_signal(
                         &tx,
@@ -350,9 +461,10 @@ async fn handle_device_socket(socket: WebSocket, state: Arc<AppState>) {
     writer.abort();
 }
 
-async fn handle_browser_socket(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_browser_socket(socket: WebSocket, addr: SocketAddr, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let ip = addr.ip();
 
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
@@ -384,7 +496,7 @@ async fn handle_browser_socket(socket: WebSocket, state: Arc<AppState>) {
                 device_id,
                 access_token,
             } => {
-                if !state.verify_access_token(&access_token) {
+                if state.rate_limiter.is_blocked(ip) {
                     send_signal(
                         &tx,
                         &SignalMessage::BrowserJoined {
@@ -392,11 +504,27 @@ async fn handle_browser_socket(socket: WebSocket, state: Arc<AppState>) {
                             session_id: String::new(),
                             ice_servers: vec![],
                             capabilities: None,
-                            error: Some("invalid access token".into()),
+                            error: Some("too many failed auth attempts".into()),
                         },
                     );
                     break;
                 }
+
+                if !state.auth.verify_browser_credential(&access_token) {
+                    state.rate_limiter.record_failure(ip);
+                    send_signal(
+                        &tx,
+                        &SignalMessage::BrowserJoined {
+                            ok: false,
+                            session_id: String::new(),
+                            ice_servers: vec![],
+                            capabilities: None,
+                            error: Some("invalid or expired session token".into()),
+                        },
+                    );
+                    break;
+                }
+                state.rate_limiter.clear(ip);
 
                 let device = state.devices.read().await.get(&device_id).cloned();
                 let Some(device) = device else {

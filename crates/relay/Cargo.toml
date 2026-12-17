@@ -18,3 +18,7 @@ futures-util.workspace = true
 uuid.workspace = true
 tower-http = { version = "0.6", features = ["fs", "cors"] }
 subtle = "2.6"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
