@@ -1,0 +1,25 @@
+[Unit]
+Description=EdgeConnect Low-Latency WebRTC Device Agent
+After=network-online.target graphical.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Environment=DISPLAY=:0
+Environment=EDGECONNECT_RELAY_URL=wss://relay.yourdomain.com/ws/device
+Environment=EDGECONNECT_DEVICE_TOKEN=change-me-device-secret
+Environment=EDGECONNECT_ENCODER=auto
+Environment=EDGECONNECT_WIDTH=1280
+Environment=EDGECONNECT_HEIGHT=720
+Environment=EDGECONNECT_FPS=60
+Environment=EDGECONNECT_BITRATE_KBPS=4000
+# Uncomment for headless machines with no monitor attached:
+# Environment=EDGECONNECT_VIRTUAL_DISPLAY=true
+# Environment=DISPLAY=:99
+ExecStart=/usr/local/bin/edgeconnect-agent
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

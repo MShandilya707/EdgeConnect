@@ -1,0 +1,30 @@
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.relay
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      EDGECONNECT_DEVICE_TOKEN: "${EDGECONNECT_DEVICE_TOKEN:-change-me-device-secret}"
+      EDGECONNECT_ACCESS_TOKEN: "${EDGECONNECT_ACCESS_TOKEN:-change-me-browser-token}"
+      EDGECONNECT_STUN_URLS: "stun:stun.l.google.com:19302"
+      # Uncomment when running coturn on your VPS public IP:
+      # EDGECONNECT_TURN_URL: "turn:YOUR_VPS_IP:3478"
+      # EDGECONNECT_TURN_USER: "edgeconnect"
+      # EDGECONNECT_TURN_PASS: "change-me-turn-pass"
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    restart: unless-stopped
+    network_mode: host
+    command:
+      - -n
+      - --log-file=stdout
+      - --lt-cred-mech
+      - --fingerprint
+      - --user=edgeconnect:change-me-turn-pass
+      - --realm=edgeconnect.local
+      - --min-port=49152
+      - --max-port=49252

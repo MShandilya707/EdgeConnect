@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EdgeConnect — Multi-Node Remote Control</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot" id="status-dot"></span>
+          <strong>EdgeConnect</strong>
+          <span class="muted" id="status-text">Disconnected</span>
+        </div>
+
+        <nav class="session-tabs" id="session-tabs"></nav>
+
+        <div class="hud" id="hud">
+          <span id="hud-rtt">RTT: -- ms</span>
+          <span id="hud-encoder">ENC: --</span>
+          <div class="view-switch" id="view-switch" hidden>
+            <button id="btn-mode-gui" class="btn secondary active">GUI</button>
+            <button id="btn-mode-terminals" class="btn secondary">Terminals</button>
+          </div>
+          <button id="btn-add-device" class="btn secondary">+ Devices</button>
+          <button id="btn-pointer-lock" class="btn secondary" disabled>Pointer Lock</button>
+          <button id="btn-terminal" class="btn secondary" disabled>Terminal</button>
+          <button id="btn-fullscreen" class="btn secondary" disabled>Fullscreen</button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <section id="connect-panel" class="card">
+          <div class="card-header">
+            <h1>Connect to Devices</h1>
+            <button id="btn-close-connect" class="btn secondary" hidden>Back to Workspace</button>
+          </div>
+          <p class="muted">
+            Connect to one or multiple Jetson/Ubuntu nodes simultaneously. Switch between active GUI control or view all node terminals side-by-side.
+          </p>
+          <div class="form-grid">
+            <label>
+              Relay URL
+              <input id="relay-url" type="text" placeholder="ws://127.0.0.1:8080" />
+            </label>
+            <label>
+              Access Token
+              <input id="access-token" type="password" placeholder="Enter access token" />
+            </label>
+          </div>
+          <div class="actions">
+            <button id="btn-fetch-devices" class="btn primary">Load Online Devices</button>
+          </div>
+          <div id="device-list" class="device-list"></div>
+          <p id="connect-error" class="error-text" hidden></p>
+        </section>
+
+        <section id="stage" class="stage" hidden>
+          <video id="remote-video" autoplay playsinline muted tabindex="0"></video>
+          <aside id="terminal-drawer" class="terminal-drawer" hidden>
+            <div class="terminal-header">
+              <div class="terminal-title">
+                <span>Remote PTY</span>
+                <span class="muted" id="terminal-device-label"></span>
+              </div>
+              <button id="btn-close-terminal" class="btn secondary">Hide</button>
+            </div>
+            <div id="terminal-slots" class="terminal-slots"></div>
+          </aside>
+        </section>
+
+        <section id="terminals-view" class="terminals-view" hidden>
+          <div class="terminals-toolbar">
+            <div class="terminal-title">
+              <strong>Multi-Node Terminal Grid</strong>
+              <span class="muted" id="terminals-count">0 connected</span>
+            </div>
+            <div class="hud">
+              <button id="btn-broadcast" class="btn secondary">Broadcast Input: OFF</button>
+            </div>
+          </div>
+          <div id="terminal-grid" class="terminal-grid"></div>
+        </section>
+      </main>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

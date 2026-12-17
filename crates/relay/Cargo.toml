@@ -1,0 +1,20 @@
+[package]
+name = "edgeconnect-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+edgeconnect-protocol = { path = "../protocol" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+axum.workspace = true
+futures-util.workspace = true
+uuid.workspace = true
+tower-http = { version = "0.6", features = ["fs", "cors"] }
+subtle = "2.6"
